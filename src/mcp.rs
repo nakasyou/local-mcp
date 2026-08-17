@@ -89,11 +89,11 @@ fn tools() -> Value {
     #[cfg(windows)]
     let write_file_description = "Write a UTF-8 file directly on the Windows host without a Codex sandbox. Relative paths use the session working directory.";
     #[cfg(not(windows))]
-    let execute_description = "Execute argv without a shell in the Codex sandbox. Returns the normal result when it finishes within 30 seconds; otherwise returns a job_id for use with poll_job or stop_job. Network is disabled and approval is not required.";
+    let execute_description = "Execute argv without a shell in the Codex sandbox. Returns the normal result when it finishes within 30 seconds; otherwise returns a job_id for use with poll_job or stop_job. Network is disabled and approval is not required. cwd must be inside a permitted sandbox root.";
     #[cfg(windows)]
     let execute_description = "Execute argv without a shell directly on the Windows host. Returns the normal result when it finishes within 30 seconds; otherwise returns a job_id for use with poll_job or stop_job. This has the user's filesystem and network access and requires approval unless the session is in yolo mode.";
     #[cfg(not(windows))]
-    let start_command_description = "Start argv immediately as a background job in the Codex sandbox and return a job_id without waiting for completion. Network is disabled and approval is not required.";
+    let start_command_description = "Start argv immediately as a background job in the Codex sandbox and return a job_id without waiting for completion. Network is disabled and approval is not required. cwd must be inside a permitted sandbox root.";
     #[cfg(windows)]
     let start_command_description = "Start argv immediately as a background job directly on the Windows host and return a job_id without waiting for completion. This has the user's filesystem and network access and requires approval unless the session is in yolo mode.";
 
@@ -384,10 +384,16 @@ async fn spawn_sandboxed_command(
     }
     #[cfg(not(windows))]
     let _ = operation;
-    let mut roots = session.permitted_directories.clone();
-    if !roots.iter().any(|root| cwd.starts_with(root)) {
-        roots.push(cwd.clone());
-    }
+    #[cfg(not(windows))]
+    anyhow::ensure!(
+        session
+            .permitted_directories
+            .iter()
+            .any(|root| cwd.starts_with(root)),
+        "cwd {} is outside every permitted sandbox root; add it with `/permission allow <directory>`",
+        cwd.display()
+    );
+    let roots = session.permitted_directories.clone();
     let rendered_command = render_command(&command);
     approvals::activity(&session.id, format!("Running {rendered_command}"), None).await;
     let session_id = session.id.clone();
@@ -688,5 +694,45 @@ mod tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
 
         assert_eq!(result["content"][0]["mimeType"], "image/gif");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn rejects_a_command_cwd_outside_the_permitted_sandbox_roots() {
+        let root = std::env::temp_dir().join(format!("local-mcp-{}", uuid::Uuid::new_v4()));
+        let inside = root.join("inside");
+        let outside = std::env::temp_dir().join(format!("local-mcp-out-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&inside).await.unwrap();
+        tokio::fs::create_dir(&outside).await.unwrap();
+        let inside = std::fs::canonicalize(&inside).unwrap();
+        let session = config::Session {
+            id: "reject-cwd-test".to_owned(),
+            cwd: inside.clone(),
+            permitted_directories: vec![inside],
+        };
+        let inside_args = json!({"session_id": session.id, "command": ["true"], "cwd": "."});
+        let outside_args = json!({
+            "session_id": session.id,
+            "command": ["true"],
+            "cwd": outside.to_string_lossy(),
+        });
+
+        let error = spawn_sandboxed_command("execute", &outside_args, &session)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("outside every permitted sandbox root"),
+            "unexpected error: {error:#}"
+        );
+
+        let (_, handle) = spawn_sandboxed_command("execute", &inside_args, &session)
+            .await
+            .expect("cwd inside the session root must be accepted");
+        handle.abort();
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(outside).await.unwrap();
     }
 }
